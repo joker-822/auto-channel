@@ -1,31 +1,40 @@
 import base64
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+import hashlib
 import html
+import io
+import json
 import logging
 import os
 import random
+import socket
+import time
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 import requests
-from telegram import Bot, Update
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+)
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
-# ပေးထားသော Token နှင့် ID (Railway Variables ထဲမှာလည်း ထည့်ထားနိုင်သည်)
 BOT_TOKEN = os.environ.get(
     "BOT_TOKEN",
     "9239097787:AAHCsD47no7zlw_Av3W_GVagZSYbQDV6JsU",
 )
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "8753276677")
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "@virtualvpnkey")
 ADMIN_USER_ID = int(os.environ.get("ADMIN_USER_ID", "8753276677"))
-
 SUB_URL = "https://shadowmere.xyz/api/b64sub/"
-INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS", "21600"))  # ၆ နာရီခြား (စက္ကန့် ၂၁၆၀၀)
-TZ = ZoneInfo("Asia/Yangon")  # မြန်မာစံတော်ချိန် (UTC+6:30)
+STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
+TZ = ZoneInfo("Asia/Yangon")
 
 MORNING_KEYWORDS = ("singapore", "sg", "🇸🇬")
 AFTERNOON_KEYWORDS = ("japan", "jp", "🇯🇵")
@@ -36,29 +45,180 @@ BACKUP_KEYWORDS = (
     "netherlands", "nl", "🇳🇱",
     "germany", "de", "🇩🇪",
 )
+AEAD_CIPHERS = ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305")
+
+DEFAULT_STATE = {
+    "interval_seconds": int(os.environ.get("INTERVAL_SECONDS", "21600")),
+    "schedule_mode": "interval",  # "interval" or "daily_8_13"
+    "max_ping_ms": 500,
+    "multi_ping": True,
+    "prefer_aead": True,
+    "dedup_enabled": True,
+    "ping_enabled": True,
+    "replace_old_post": False,
+    "cooldown_seconds": 60,
+    "posted_hashes": [],
+    "last_channel_msg_id": None,
+    "last_post_ts": 0.0,
+    "last_post_mmt": "—",
+    "last_ping_ms": None,
+    "total_posts": 0,
+}
 
 
-def decode_ss_remark(ss_url: str) -> str:
-    """ss:// link ထဲက #remark သို့မဟုတ် decoded part ထဲက စာသားကို ယူခြင်း"""
+def load_state() -> dict:
+    data = json.loads(json.dumps(DEFAULT_STATE))
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                data.update(saved)
+        except Exception as e:
+            logging.warning("Failed to load state file: %s", e)
+    data["posted_hashes"] = list(dict.fromkeys(data.get("posted_hashes", [])))[-500:]
+    return data
+
+
+def save_state(state: dict) -> None:
+    try:
+        payload = dict(state)
+        payload["posted_hashes"] = list(dict.fromkeys(payload.get("posted_hashes", [])))[-500:]
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.warning("Failed to save state file: %s", e)
+
+
+STATE = load_state()
+NEXT_RUN_TS = time.time() + STATE["interval_seconds"]
+
+
+def key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_ss_host_port(ss_url: str) -> tuple[str | None, int | None]:
+    try:
+        without_scheme = ss_url[5:].split("#", 1)[0].strip()
+        if "@" in without_scheme:
+            host_port = without_scheme.rsplit("@", 1)[1]
+        else:
+            padded = without_scheme + "=" * ((4 - len(without_scheme) % 4) % 4)
+            decoded = base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8", errors="ignore")
+            if "@" not in decoded:
+                return None, None
+            host_port = decoded.rsplit("@", 1)[1]
+
+        host_port = host_port.split("/", 1)[0].split("?", 1)[0].strip()
+        if host_port.startswith("["):
+            host, rest = host_port[1:].split("]", 1)
+            port = int(rest.lstrip(":"))
+            return host, port
+
+        if ":" not in host_port:
+            return None, None
+        host, port_str = host_port.rsplit(":", 1)
+        return host.strip(), int(port_str.strip())
+    except Exception:
+        return None, None
+
+
+def tcp_ping_once(host: str, port: int, timeout: float = 1.3) -> float | None:
+    start = time.perf_counter()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return round((time.perf_counter() - start) * 1000.0, 1)
+    except Exception:
+        return None
+
+
+def probe_key_latency(host: str, port: int, multi: bool) -> float | None:
+    first = tcp_ping_once(host, port, timeout=1.3)
+    if first is None:
+        return None
+    if not multi:
+        return first
+    second = tcp_ping_once(host, port, timeout=1.3)
+    if second is None:
+        return first
+    return round((first + second) / 2.0, 1)
+
+
+def ping_keys_map(keys: list[str], max_workers: int = 20) -> dict[str, float | None]:
+    results: dict[str, float | None] = {}
+    targets: list[tuple[str, str, int]] = []
+    multi = bool(STATE.get("multi_ping", True))
+
+    for k in keys:
+        host, port = parse_ss_host_port(k)
+        if host and port and 1 <= port <= 65535:
+            targets.append((k, host, port))
+        else:
+            results[k] = None
+
+    if not targets:
+        return results
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(targets))) as pool:
+        future_to_key = {
+            pool.submit(probe_key_latency, host, port, multi): k
+            for k, host, port in targets
+        }
+        for fut in as_completed(future_to_key):
+            k = future_to_key[fut]
+            try:
+                results[k] = fut.result()
+            except Exception:
+                results[k] = None
+
+    return results
+
+
+def decode_ss_full_text(ss_url: str) -> str:
     parts = [ss_url.lower()]
     if "#" in ss_url:
-        remark = unquote(ss_url.split("#", 1)[1]).lower()
-        parts.append(remark)
+        parts.append(unquote(ss_url.split("#", 1)[1]).lower())
 
     body = ss_url[5:].split("#", 1)[0]
-    if "@" not in body:
-        padded = body + "=" * ((4 - len(body) % 4) % 4)
+    padded = body + "=" * ((4 - len(body) % 4) % 4)
+    for decoder in (base64.urlsafe_b64decode, base64.b64decode):
         try:
-            decoded_body = base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8", errors="ignore").lower()
-            parts.append(decoded_body)
+            decoded = decoder(padded.encode("utf-8")).decode("utf-8", errors="ignore").lower()
+            if decoded:
+                parts.append(decoded)
+                break
         except Exception:
-            pass
+            continue
 
     return " ".join(parts)
 
 
+def is_aead_cipher(key: str) -> bool:
+    haystack = decode_ss_full_text(key)
+    return any(c in haystack for c in AEAD_CIPHERS)
+
+
+def detect_region_tag(key: str) -> str:
+    if match_keywords(key, MORNING_KEYWORDS):
+        return "Singapore"
+    if match_keywords(key, AFTERNOON_KEYWORDS):
+        return "Japan"
+    for kw in BACKUP_KEYWORDS:
+        if kw in ("us", "united states", "🇺🇸"):
+            if match_keywords(key, ("us", "united states", "🇺🇸")):
+                return "US"
+        elif kw in ("taiwan", "tw", "🇹🇼"):
+            if match_keywords(key, ("taiwan", "tw", "🇹🇼")):
+                return "Taiwan"
+        elif kw in ("hong kong", "hk", "🇭🇰"):
+            if match_keywords(key, ("hong kong", "hk", "🇭🇰")):
+                return "Hong Kong"
+    return "Fast Route"
+
+
 def match_keywords(key: str, keywords: tuple[str, ...]) -> bool:
-    haystack = decode_ss_remark(key)
+    haystack = decode_ss_full_text(key)
     short_codes = {"sg", "jp", "us", "tw", "hk", "nl", "de"}
 
     for kw in keywords:
@@ -79,40 +239,13 @@ def match_keywords(key: str, keywords: tuple[str, ...]) -> bool:
     return False
 
 
-def get_period_label(now_mmt: datetime) -> tuple[str, str]:
+def get_period_code(now_mmt: datetime) -> tuple[str, str]:
     hour = now_mmt.hour
     if 0 <= hour < 12:
-        return "morning", "🌅 မနက်ပိုင်း (Singapore ဦးစားပေး)"
+        return "morning", "Morning • SG Priority"
     if 12 <= hour < 18:
-        return "afternoon", "☀️ နေ့လည်ပိုင်း (Japan ဦးစားပေး)"
-    return "evening", "🌙 ညပိုင်း"
-
-
-def select_best_ss_key(keys: list[str], now_mmt: datetime) -> tuple[str | None, str]:
-    if not keys:
-        return None, "⚠️ Subscription ထဲမှာ ss:// key မတွေ့ပါ။"
-
-    period, period_title = get_period_label(now_mmt)
-
-    if period == "morning":
-        sg_keys = [k for k in keys if match_keywords(k, MORNING_KEYWORDS)]
-        if sg_keys:
-            return sg_keys[0], f"{period_title} — Singapore တွေ့ရှိ"
-        backup_keys = [k for k in keys if match_keywords(k, BACKUP_KEYWORDS)]
-        if backup_keys:
-            return backup_keys[0], f"{period_title} — Singapore မရှိ၍ အခြားသင့်တော်ရာ"
-        return keys[0], f"{period_title} — Singapore မရှိ၍ ပထမဆုံး key"
-
-    if period == "afternoon":
-        jp_keys = [k for k in keys if match_keywords(k, AFTERNOON_KEYWORDS)]
-        if jp_keys:
-            return jp_keys[0], f"{period_title} — Japan တွေ့ရှိ"
-        backup_keys = [k for k in keys if match_keywords(k, BACKUP_KEYWORDS)]
-        if backup_keys:
-            return backup_keys[0], f"{period_title} — Japan မရှိ၍ အခြားသင့်တော်ရာ"
-        return keys[0], f"{period_title} — Japan မရှိ၍ ပထမဆုံး key"
-
-    return random.choice(keys), f"{period_title} — ရွေးချယ်ထားသော key"
+        return "afternoon", "Afternoon • JP Priority"
+    return "evening", "Evening • Best Ping"
 
 
 def fetch_ss_keys(url: str) -> list[str]:
@@ -133,98 +266,297 @@ def fetch_ss_keys(url: str) -> list[str]:
     return keys
 
 
-async def post_scheduled_ss(bot: Bot) -> bool:
-    if not CHANNEL_ID:
-        raise ValueError("CHANNEL_ID is missing.")
+def filter_unseen(keys: list[str]) -> list[str]:
+    if not STATE.get("dedup_enabled", True):
+        return keys
+    posted = set(STATE.get("posted_hashes", []))
+    unseen = [k for k in keys if key_hash(k) not in posted]
+    if not unseen and keys:
+        STATE["posted_hashes"] = []
+        save_state(STATE)
+        return keys
+    return unseen
+
+
+def rank_candidates(candidates: list[str], ping_map: dict[str, float | None]) -> list[tuple[str, float | None]]:
+    if not candidates:
+        return []
+
+    filtered = list(candidates)
+    if STATE.get("ping_enabled", True):
+        max_ms = STATE.get("max_ping_ms")
+        live = [k for k in filtered if ping_map.get(k) is not None]
+        if max_ms is not None:
+            within = [k for k in live if (ping_map.get(k) or 999999) <= float(max_ms)]
+            if within:
+                filtered = within
+            elif live:
+                filtered = live
+        elif live:
+            filtered = live
+
+    if STATE.get("prefer_aead", True):
+        aead = [k for k in filtered if is_aead_cipher(k)]
+        if aead:
+            filtered = aead
+
+    if STATE.get("ping_enabled", True):
+        filtered.sort(key=lambda k: ping_map.get(k) if ping_map.get(k) is not None else 999999.0)
+
+    return [(k, ping_map.get(k)) for k in filtered]
+
+
+def pick_two_keys_by_mode(keys: list[str], mode: str, now_mmt: datetime) -> list[tuple[str, str, float | None]]:
+    """လက်ရှိ mode အလိုက် အကောင်းဆုံး key ၂ ခုကို ရွေးခြင်း"""
+    pool = filter_unseen(keys)
+    if not pool:
+        return []
+
+    ping_map = ping_keys_map(pool) if STATE.get("ping_enabled", True) else {k: None for k in pool}
+
+    effective_mode = mode
+    if mode == "auto":
+        period, _ = get_period_code(now_mmt)
+        effective_mode = "sg" if period == "morning" else ("jp" if period == "afternoon" else "best")
+
+    ordered_pools: list[list[str]] = []
+    if effective_mode == "sg":
+        sg = [k for k in pool if match_keywords(k, MORNING_KEYWORDS)]
+        backup = [k for k in pool if match_keywords(k, BACKUP_KEYWORDS) and k not in sg]
+        rest = [k for k in pool if k not in sg and k not in backup]
+        ordered_pools = [sg, backup, rest]
+    elif effective_mode == "jp":
+        jp = [k for k in pool if match_keywords(k, AFTERNOON_KEYWORDS)]
+        backup = [k for k in pool if match_keywords(k, BACKUP_KEYWORDS) and k not in jp]
+        rest = [k for k in pool if k not in jp and k not in backup]
+        ordered_pools = [jp, backup, rest]
+    elif effective_mode == "best":
+        ordered_pools = [pool]
+    else:
+        shuffled = list(pool)
+        random.shuffle(shuffled)
+        ordered_pools = [shuffled]
+
+    picked: list[tuple[str, str, float | None]] = []
+    used_set: set[str] = set()
+
+    for grp in ordered_pools:
+        ranked = rank_candidates([k for k in grp if k not in used_set], ping_map)
+        for k, ms in ranked:
+            picked.append((k, detect_region_tag(k), ms))
+            used_set.add(k)
+            if len(picked) == 2:
+                return picked
+
+    return picked
+
+
+def format_engaging_channel_post(
+    items: list[tuple[str, str, float | None]],
+    mode: str,
+    now_mmt: datetime,
+) -> str:
+    """ဖတ်သူ စိတ်ဝင်စားစေမယ့် clean + engaging channel post (key 2 ခု + လိုင်းကောင်းစေနိုင်တဲ့ အကြောင်းရင်း)"""
+    time_str = html.escape(now_mmt.strftime("%I:%M %p"))
+    period_note = (
+        "မနက်ပိုင်း route အတွက် ရွေးထားသော 2-Key Pair"
+        if mode == "sg" or (mode == "auto" and now_mmt.hour < 12)
+        else (
+            "နေ့လည်ပိုင်း route အတွက် ရွေးထားသော 2-Key Pair"
+            if mode == "jp" or (mode == "auto" and 12 <= now_mmt.hour < 18)
+            else "Latency စစ်ပြီး ရွေးချယ်ထားသော 2-Key Pair"
+        )
+    )
+
+    lines: list[str] = [
+        f"⚡ <b>2x Fast SS Keys • {time_str}</b>",
+        f"<i>{html.escape(period_note)}</i>",
+        "",
+    ]
+
+    for idx, (k, tag, ms) in enumerate(items, start=1):
+        ping_txt = f" ({ms:.0f}ms)" if ms is not None else ""
+        lines.append(f"<b>Key #{idx} — {html.escape(tag)}{html.escape(ping_txt)}</b>")
+        lines.append(f"<code>{html.escape(k)}</code>")
+        if idx < len(items):
+            lines.append("")
+
+    lines.append("")
+    lines.append(
+        "💡 <b>ဘာကြောင့် လိုင်းပိုကောင်းစေနိုင်လဲ?</b>\n"
+        "• Connection response မြန်ပြီး packet drop နည်းစေမယ့် route ကို ဦးစားပေး ရွေးထားပါတယ်\n"
+        "• 2 ခုတွဲ ဖြစ်တဲ့အတွက် တစ်ခု နှေးသွားရင် ကျန်တစ်ခုကို ချက်ချင်းပြောင်းသုံးပြီး ဆက်သွားနိုင်ပါတယ်\n"
+        "• Video/Stream၊ Social နဲ့ Game စတဲ့ အသုံးပြုမှုအလိုက် ကိုက်ညီရာ key ကို ရွေးစမ်းနိုင်ပါတယ်"
+    )
+    return "\n".join(lines)
+
+
+def compute_next_daily_8_13_ts(now_mmt: datetime) -> float:
+    slots = [
+        now_mmt.replace(hour=8, minute=0, second=0, microsecond=0),
+        now_mmt.replace(hour=13, minute=0, second=0, microsecond=0),
+    ]
+    for s in slots:
+        if s > now_mmt:
+            return s.timestamp()
+    tomorrow_8 = (now_mmt + timedelta(days=1)).replace(hour=8, minute=0, second=0, microsecond=0)
+    return tomorrow_8.timestamp()
+
+
+def sync_schedule_jobs(context: ContextTypes.DEFAULT_TYPE) -> None:
+    global NEXT_RUN_TS
+    if not context.job_queue:
+        return
+    for job in context.job_queue.get_jobs_by_name("auto_ss_job"):
+        job.schedule_removal()
+
+    now_mmt = datetime.now(TZ)
+    if STATE.get("schedule_mode") == "daily_8_13":
+        next_ts = compute_next_daily_8_13_ts(now_mmt)
+        NEXT_RUN_TS = next_ts
+        delay = max(5.0, next_ts - time.time())
+        context.job_queue.run_once(scheduled_job, when=delay, name="auto_ss_job")
+    else:
+        interval = int(STATE.get("interval_seconds", 21600))
+        NEXT_RUN_TS = time.time() + interval
+        context.job_queue.run_repeating(
+            scheduled_job,
+            interval=interval,
+            first=interval,
+            name="auto_ss_job",
+        )
+
+
+def build_panel_keyboard() -> InlineKeyboardMarkup:
+    hours = int(STATE.get("interval_seconds", 21600)) // 3600
+    sched_btn = "🕒 8AM/1PM" if STATE.get("schedule_mode") == "daily_8_13" else f"⏱ Every {hours}h"
+    ping_btn = "🏓 Ping: ON" if STATE.get("ping_enabled", True) else "🏓 Ping: OFF"
+    dedup_btn = "🔁 Dedup: ON" if STATE.get("dedup_enabled", True) else "🔁 Dedup: OFF"
+    aead_btn = "🛡 AEAD: ON" if STATE.get("prefer_aead", True) else "🛡 AEAD: ALL"
+    multi_btn = "📡 2xPing: ON" if STATE.get("multi_ping", True) else "📡 1xPing"
+    repl_btn = "🗑 Replace: ON" if STATE.get("replace_old_post", False) else "➕ Keep Old"
+    max_p = STATE.get("max_ping_ms")
+    max_btn = f"🎯 Max:{max_p}ms" if max_p is not None else "🎯 Max:OFF"
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⚡ Post 2 Keys", callback_data="act:post:auto"),
+                InlineKeyboardButton("🚀 2x Fastest", callback_data="act:post:best"),
+            ],
+            [
+                InlineKeyboardButton("🇸🇬 2x SG", callback_data="act:post:sg"),
+                InlineKeyboardButton("🇯🇵 2x JP", callback_data="act:post:jp"),
+            ],
+            [
+                InlineKeyboardButton("🔍 Preview 2", callback_data="act:preview:auto"),
+                InlineKeyboardButton("📊 Ping Stats", callback_data="act:stats"),
+            ],
+            [
+                InlineKeyboardButton(sched_btn, callback_data="act:toggle_sched"),
+                InlineKeyboardButton(max_btn, callback_data="act:cycle_max_ping"),
+            ],
+            [
+                InlineKeyboardButton(ping_btn, callback_data="act:toggle_ping"),
+                InlineKeyboardButton(multi_btn, callback_data="act:toggle_multi"),
+            ],
+            [
+                InlineKeyboardButton(aead_btn, callback_data="act:toggle_aead"),
+                InlineKeyboardButton(dedup_btn, callback_data="act:toggle_dedup"),
+            ],
+            [
+                InlineKeyboardButton(repl_btn, callback_data="act:toggle_replace"),
+                InlineKeyboardButton("📄 Export Live", callback_data="act:export_live"),
+            ],
+        ]
+    )
+
+
+def build_panel_text() -> str:
+    now_mmt = datetime.now(TZ)
+    _, period_desc = get_period_code(now_mmt)
+    rem_min = max(0, int(NEXT_RUN_TS - time.time())) // 60
+    sched_label = (
+        "Daily 08:00 & 13:00 MMT"
+        if STATE.get("schedule_mode") == "daily_8_13"
+        else f"Every {int(STATE.get('interval_seconds', 21600)) // 3600}h"
+    )
+    last_ms = f"{STATE['last_ping_ms']:.0f}ms" if STATE.get("last_ping_ms") is not None else "—"
+    max_p = STATE.get("max_ping_ms")
+    max_str = f"{max_p}ms" if max_p is not None else "Any"
+
+    return (
+        "🎛 <b>Control Panel (Admin)</b>\n"
+        f"🕒 MMT: <code>{html.escape(now_mmt.strftime('%Y-%m-%d %I:%M %p'))}</code>\n"
+        f"🧭 Window: <code>{html.escape(period_desc)}</code>\n"
+        f"📢 Channel: <code>{html.escape(str(CHANNEL_ID))}</code> • Batch: <code>2 Keys</code>\n"
+        f"🗓 Schedule: <code>{html.escape(sched_label)}</code> (~<code>{rem_min}m</code>)\n"
+        f"🎯 Max Ping: <code>{max_str}</code> • Last: <code>{last_ms}</code>\n"
+        f"📦 Batches Sent: <code>{STATE.get('total_posts', 0)}</code> • Last: <code>{html.escape(str(STATE.get('last_post_mmt', '—')))}</code>"
+    )
+
+
+async def execute_channel_post(bot: Bot, mode: str = "auto", ignore_cooldown: bool = False) -> tuple[bool, str]:
+    now_ts = time.time()
+    cd = int(STATE.get("cooldown_seconds", 60))
+    if not ignore_cooldown and (now_ts - float(STATE.get("last_post_ts", 0.0))) < cd:
+        wait_s = int(cd - (now_ts - float(STATE.get("last_post_ts", 0.0))))
+        return False, f"Cooldown active ({wait_s}s left)"
 
     now_mmt = datetime.now(TZ)
     keys = fetch_ss_keys(SUB_URL)
-    chosen_key, reason = select_best_ss_key(keys, now_mmt)
+    picked = pick_two_keys_by_mode(keys, mode, now_mmt)
 
-    if not chosen_key:
-        await bot.send_message(
-            chat_id=CHANNEL_ID,
-            text=(
-                f"⚠️ <b>{html.escape(now_mmt.strftime('%Y-%m-%d %I:%M %p MMT'))}</b>\n"
-                "<code>ss://</code> key မတွေ့ရှိပါ။"
-            ),
-            parse_mode="HTML",
-        )
-        return False
+    if not picked:
+        return False, "No available ss:// key found."
 
-    safe_key = html.escape(chosen_key)
-    safe_reason = html.escape(reason)
-    time_str = html.escape(now_mmt.strftime("%Y-%m-%d %I:%M %p MMT"))
+    if STATE.get("replace_old_post") and STATE.get("last_channel_msg_id"):
+        try:
+            await bot.delete_message(chat_id=CHANNEL_ID, message_id=int(STATE["last_channel_msg_id"]))
+        except Exception as e:
+            logging.warning("Could not delete old post: %s", e)
 
-    message_text = (
-        f"🔐 <b>Auto SS Key (1 Key)</b>\n"
-        f"🕒 {time_str}\n"
-        f"📌 {safe_reason}\n\n"
-        f"<code>{safe_key}</code>"
-    )
-    await bot.send_message(
+    msg_html = format_engaging_channel_post(picked, mode, now_mmt)
+    sent = await bot.send_message(
         chat_id=CHANNEL_ID,
-        text=message_text,
+        text=msg_html,
         parse_mode="HTML",
+        disable_web_page_preview=True,
     )
-    return True
+
+    pings = [ms for _, _, ms in picked if ms is not None]
+    best_ms = min(pings) if pings else None
+
+    STATE["last_channel_msg_id"] = sent.message_id
+    STATE["last_post_ts"] = now_ts
+    STATE["last_post_mmt"] = now_mmt.strftime("%m-%d %I:%M %p")
+    STATE["last_ping_ms"] = best_ms
+    STATE["total_posts"] = int(STATE.get("total_posts", 0)) + 1
+
+    posted_list = list(STATE.get("posted_hashes", []))
+    for k, _, _ in picked:
+        posted_list.append(key_hash(k))
+    STATE["posted_hashes"] = posted_list[-500:]
+    save_state(STATE)
+
+    ms_text = f" (best {best_ms:.0f}ms)" if best_ms is not None else ""
+    return True, f"Posted {len(picked)} keys{ms_text}"
 
 
 async def scheduled_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
-        posted = await post_scheduled_ss(context.bot)
-        logging.info("Scheduled post status: %s", posted)
+        ok, info = await execute_channel_post(context.bot, mode="auto", ignore_cooldown=True)
+        logging.info("Scheduled post -> ok=%s info=%s", ok, info)
     except Exception as e:
-        logging.error("Scheduled post failed: %s", e)
+        logging.error("Scheduled post error: %s", e)
+    finally:
+        sync_schedule_jobs(context)
 
 
-async def now_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.effective_user:
-        return
-
-    if update.effective_user.id != ADMIN_USER_ID:
-        await update.message.reply_text("⛔ ဒီ command ကို Admin သာ အသုံးပြုနိုင်ပါသည်။")
-        return
-
-    msg = await update.message.reply_text("⏳ လက်ရှိအချိန်အလိုက် ss:// key ရွေးပြီး တင်နေပါတယ်...")
-    try:
-        posted = await post_scheduled_ss(context.bot)
-        if posted:
-            await msg.edit_text("✅ <code>ss://</code> key တစ်ခု တင်ပြီးပါပြီ။", parse_mode="HTML")
-        else:
-            await msg.edit_text("⚠️ <code>ss://</code> key မတွေ့ပါ။", parse_mode="HTML")
-    except Exception as e:
-        await msg.edit_text(f"❌ Error: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
-
-
-async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
     if update.effective_user.id != ADMIN_USER_ID:
         return
-
-    now_mmt = datetime.now(TZ)
-    _, period_label = get_period_label(now_mmt)
     await update.message.reply_text(
-        f"🤖 <b>Bot Status: Active</b>\n"
-        f"🕒 MMT: <code>{html.escape(now_mmt.strftime('%Y-%m-%d %I:%M:%S %p'))}</code>\n"
-        f"📍 Mode: {html.escape(period_label)}\n"
-        f"📢 Target ID: <code>{html.escape(str(CHANNEL_ID))}</code>\n"
-        f"⏱ Interval: <code>{INTERVAL_SECONDS}s</code>",
-        parse_mode="HTML",
-    )
-
-
-def main() -> None:
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("now", now_command))
-    app.add_handler(CommandHandler("status", status_command))
-
-    app.job_queue.run_repeating(scheduled_job, interval=INTERVAL_SECONDS, first=10)
-
-    logging.info("Bot started | CHANNEL_ID=%s | ADMIN_USER_ID=%s | INTERVAL=%s", CHANNEL_ID, ADMIN_USER_ID, INTERVAL_SECONDS)
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
+        build_pane
