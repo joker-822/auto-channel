@@ -49,7 +49,7 @@ AEAD_CIPHERS = ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha
 
 DEFAULT_STATE = {
     "interval_seconds": int(os.environ.get("INTERVAL_SECONDS", "21600")),
-    "schedule_mode": "interval",  # "interval" or "daily_8_13"
+    "schedule_mode": "interval",
     "max_ping_ms": 500,
     "multi_ping": True,
     "prefer_aead": True,
@@ -204,16 +204,12 @@ def detect_region_tag(key: str) -> str:
         return "Singapore"
     if match_keywords(key, AFTERNOON_KEYWORDS):
         return "Japan"
-    for kw in BACKUP_KEYWORDS:
-        if kw in ("us", "united states", "🇺🇸"):
-            if match_keywords(key, ("us", "united states", "🇺🇸")):
-                return "US"
-        elif kw in ("taiwan", "tw", "🇹🇼"):
-            if match_keywords(key, ("taiwan", "tw", "🇹🇼")):
-                return "Taiwan"
-        elif kw in ("hong kong", "hk", "🇭🇰"):
-            if match_keywords(key, ("hong kong", "hk", "🇭🇰")):
-                return "Hong Kong"
+    if match_keywords(key, ("us", "united states", "🇺🇸")):
+        return "US"
+    if match_keywords(key, ("taiwan", "tw", "🇹🇼")):
+        return "Taiwan"
+    if match_keywords(key, ("hong kong", "hk", "🇭🇰")):
+        return "Hong Kong"
     return "Fast Route"
 
 
@@ -307,7 +303,6 @@ def rank_candidates(candidates: list[str], ping_map: dict[str, float | None]) ->
 
 
 def pick_two_keys_by_mode(keys: list[str], mode: str, now_mmt: datetime) -> list[tuple[str, str, float | None]]:
-    """လက်ရှိ mode အလိုက် အကောင်းဆုံး key ၂ ခုကို ရွေးခြင်း"""
     pool = filter_unseen(keys)
     if not pool:
         return []
@@ -356,7 +351,6 @@ def format_engaging_channel_post(
     mode: str,
     now_mmt: datetime,
 ) -> str:
-    """ဖတ်သူ စိတ်ဝင်စားစေမယ့် clean + engaging channel post (key 2 ခု + လိုင်းကောင်းစေနိုင်တဲ့ အကြောင်းရင်း)"""
     time_str = html.escape(now_mmt.strftime("%I:%M %p"))
     period_note = (
         "မနက်ပိုင်း route အတွက် ရွေးထားသော 2-Key Pair"
@@ -559,4 +553,213 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != ADMIN_USER_ID:
         return
     await update.message.reply_text(
-        build_pane
+        build_panel_text(),
+        reply_markup=build_panel_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+async def now_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+    ok, info = await execute_channel_post(context.bot, mode="auto", ignore_cooldown=True)
+    await update.message.reply_text(
+        f"✅ {html.escape(info)}" if ok else f"⚠️ {html.escape(info)}",
+        reply_markup=build_panel_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user:
+        return
+    if query.from_user.id != ADMIN_USER_ID:
+        await query.answer("Unauthorized", show_alert=True)
+        return
+
+    await query.answer()
+    data = query.data or ""
+
+    try:
+        if data.startswith("act:post:"):
+            mode = data.split(":", 2)[2]
+            ok, info = await execute_channel_post(context.bot, mode=mode, ignore_cooldown=False)
+            status_line = f"✅ <b>{html.escape(info)}</b>" if ok else f"⚠️ <b>{html.escape(info)}</b>"
+            await query.edit_message_text(
+                f"{status_line}\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data.startswith("act:preview:"):
+            mode = data.split(":", 2)[2]
+            now_mmt = datetime.now(TZ)
+            keys = fetch_ss_keys(SUB_URL)
+            picked = pick_two_keys_by_mode(keys, mode, now_mmt)
+            if not picked:
+                preview_box = "⚠️ No key available."
+            else:
+                parts = ["🔎 <b>Preview (2 Keys)</b>"]
+                for i, (k, tag, ms) in enumerate(picked, start=1):
+                    ms_s = f" • {ms:.0f}ms" if ms is not None else ""
+                    parts.append(f"#{i} <b>{html.escape(tag)}{html.escape(ms_s)}</b>\n<code>{html.escape(k)}</code>")
+                preview_box = "\n".join(parts)
+            await query.edit_message_text(
+                f"{preview_box}\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:stats":
+            keys = fetch_ss_keys(SUB_URL)
+            ping_map = ping_keys_map(keys)
+            alive_vals = [v for v in ping_map.values() if v is not None]
+            best_ms = f"{min(alive_vals):.0f}ms" if alive_vals else "—"
+            avg_ms = f"{sum(alive_vals) / len(alive_vals):.0f}ms" if alive_vals else "—"
+            sg_live = sum(1 for k in keys if match_keywords(k, MORNING_KEYWORDS) and ping_map.get(k) is not None)
+            jp_live = sum(1 for k in keys if match_keywords(k, AFTERNOON_KEYWORDS) and ping_map.get(k) is not None)
+            aead_live = sum(1 for k in keys if is_aead_cipher(k) and ping_map.get(k) is not None)
+
+            stats_box = (
+                "📊 <b>Ping &amp; Sub Stats</b>\n"
+                f"• Total SS: <code>{len(keys)}</code> • Live: <code>{len(alive_vals)}</code>\n"
+                f"• Best: <code>{best_ms}</code> • Avg: <code>{avg_ms}</code>\n"
+                f"• Live SG: <code>{sg_live}</code> • Live JP: <code>{jp_live}</code> • AEAD: <code>{aead_live}</code>"
+            )
+            await query.edit_message_text(
+                f"{stats_box}\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:toggle_sched":
+            if STATE.get("schedule_mode") == "interval":
+                cycle = [3600, 10800, 21600, 43200]
+                cur = int(STATE.get("interval_seconds", 21600))
+                idx = cycle.index(cur) if cur in cycle else -1
+                if idx + 1 < len(cycle):
+                    STATE["interval_seconds"] = cycle[idx + 1]
+                else:
+                    STATE["schedule_mode"] = "daily_8_13"
+            else:
+                STATE["schedule_mode"] = "interval"
+                STATE["interval_seconds"] = 3600
+
+            save_state(STATE)
+            sync_schedule_jobs(context)
+            await query.edit_message_text(
+                f"🗓 Schedule updated.\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:cycle_max_ping":
+            thresholds = [250, 400, 600, None]
+            cur = STATE.get("max_ping_ms")
+            idx = thresholds.index(cur) if cur in thresholds else -1
+            STATE["max_ping_ms"] = thresholds[(idx + 1) % len(thresholds)]
+            save_state(STATE)
+            await query.edit_message_text(
+                f"🎯 Max ping limit updated.\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:toggle_ping":
+            STATE["ping_enabled"] = not bool(STATE.get("ping_enabled", True))
+            save_state(STATE)
+            await query.edit_message_text(
+                f"🏓 Ping set to <b>{'ON' if STATE['ping_enabled'] else 'OFF'}</b>.\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:toggle_multi":
+            STATE["multi_ping"] = not bool(STATE.get("multi_ping", True))
+            save_state(STATE)
+            await query.edit_message_text(
+                f"📡 Multi-sample ping: <b>{'2x Avg ON' if STATE['multi_ping'] else '1x Fast'}</b>.\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:toggle_aead":
+            STATE["prefer_aead"] = not bool(STATE.get("prefer_aead", True))
+            save_state(STATE)
+            await query.edit_message_text(
+                f"🛡 AEAD priority: <b>{'ON' if STATE['prefer_aead'] else 'ALL'}</b>.\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:toggle_dedup":
+            STATE["dedup_enabled"] = not bool(STATE.get("dedup_enabled", True))
+            save_state(STATE)
+            await query.edit_message_text(
+                f"🔁 Dedup set to <b>{'ON' if STATE['dedup_enabled'] else 'OFF'}</b>.\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:toggle_replace":
+            STATE["replace_old_post"] = not bool(STATE.get("replace_old_post", False))
+            save_state(STATE)
+            await query.edit_message_text(
+                f"🗑 Replace old post: <b>{'ON' if STATE['replace_old_post'] else 'OFF'}</b>.\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif data == "act:export_live":
+            keys = fetch_ss_keys(SUB_URL)
+            ping_map = ping_keys_map(keys)
+            live_keys = [k for k in keys if ping_map.get(k) is not None]
+            live_keys.sort(key=lambda k: ping_map.get(k) or 999999)
+
+            if not live_keys:
+                await query.edit_message_text(
+                    f"⚠️ No live ss:// keys found right now.\n\n{build_panel_text()}",
+                    reply_markup=build_panel_keyboard(),
+                    parse_mode="HTML",
+                )
+                return
+
+            buf = io.BytesIO(("\n".join(live_keys) + "\n").encode("utf-8"))
+            buf.name = "live_ss_keys.txt"
+            await context.bot.send_document(
+                chat_id=ADMIN_USER_ID,
+                document=buf,
+                caption=f"Live SS Keys: {len(live_keys)}/{len(keys)}",
+            )
+            await query.edit_message_text(
+                f"📄 Exported <b>{len(live_keys)}</b> live keys to your DM.\n\n{build_panel_text()}",
+                reply_markup=build_panel_keyboard(),
+                parse_mode="HTML",
+            )
+
+    except Exception as e:
+        logging.error("Button action failed: %s", e)
+        await query.edit_message_text(
+            f"❌ <code>{html.escape(str(e))}</code>\n\n{build_panel_text()}",
+            reply_markup=build_panel_keyboard(),
+            parse_mode="HTML",
+        )
+
+
+def main() -> None:
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("menu", start_cmd))
+    app.add_handler(CommandHandler("now", now_cmd))
+    app.add_handler(CallbackQueryHandler(button_handler))
+
+    sync_schedule_jobs(app)
+    logging.info("2-Key Engaging SS Bot started -> channel=%s", CHANNEL_ID)
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
