@@ -49,7 +49,7 @@ AEAD_CIPHERS = ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha
 
 DEFAULT_STATE = {
     "interval_seconds": int(os.environ.get("INTERVAL_SECONDS", "21600")),
-    "schedule_mode": "interval",
+    "schedule_mode": "interval",  # "interval" or "daily_8_13"
     "max_ping_ms": 500,
     "multi_ping": True,
     "prefer_aead": True,
@@ -238,10 +238,10 @@ def match_keywords(key: str, keywords: tuple[str, ...]) -> bool:
 def get_period_code(now_mmt: datetime) -> tuple[str, str]:
     hour = now_mmt.hour
     if 0 <= hour < 12:
-        return "morning", "Morning • SG Priority"
+        return "morning", "မနက်ပိုင်း • Singapore ဦးစားပေး"
     if 12 <= hour < 18:
-        return "afternoon", "Afternoon • JP Priority"
-    return "evening", "Evening • Best Ping"
+        return "afternoon", "နေ့လည်ပိုင်း • Japan ဦးစားပေး"
+    return "evening", "ညပိုင်း • Ping အကောင်းဆုံး"
 
 
 def fetch_ss_keys(url: str) -> list[str]:
@@ -423,28 +423,28 @@ def sync_schedule_jobs(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def build_panel_keyboard() -> InlineKeyboardMarkup:
     hours = int(STATE.get("interval_seconds", 21600)) // 3600
-    sched_btn = "🕒 8AM/1PM" if STATE.get("schedule_mode") == "daily_8_13" else f"⏱ Every {hours}h"
-    ping_btn = "🏓 Ping: ON" if STATE.get("ping_enabled", True) else "🏓 Ping: OFF"
-    dedup_btn = "🔁 Dedup: ON" if STATE.get("dedup_enabled", True) else "🔁 Dedup: OFF"
-    aead_btn = "🛡 AEAD: ON" if STATE.get("prefer_aead", True) else "🛡 AEAD: ALL"
-    multi_btn = "📡 2xPing: ON" if STATE.get("multi_ping", True) else "📡 1xPing"
-    repl_btn = "🗑 Replace: ON" if STATE.get("replace_old_post", False) else "➕ Keep Old"
+    sched_btn = "🕒 နေ့စဉ် 8AM/1PM" if STATE.get("schedule_mode") == "daily_8_13" else f"⏱ {hours} နာရီခြား"
+    ping_btn = "🏓 Ping: ဖွင့်" if STATE.get("ping_enabled", True) else "🏓 Ping: ပိတ်"
+    dedup_btn = "🔁 ထပ်မတင်: ဖွင့်" if STATE.get("dedup_enabled", True) else "🔁 ထပ်မတင်: ပိတ်"
+    aead_btn = "🛡 AEAD: ဦးစားပေး" if STATE.get("prefer_aead", True) else "🛡 AEAD: အားလုံး"
+    multi_btn = "📡 2xPing: ဖွင့်" if STATE.get("multi_ping", True) else "📡 1xPing: မြန်"
+    repl_btn = "🗑 အဟောင်းဖျက်: ဖွင့်" if STATE.get("replace_old_post", False) else "➕ အဟောင်းထား"
     max_p = STATE.get("max_ping_ms")
-    max_btn = f"🎯 Max:{max_p}ms" if max_p is not None else "🎯 Max:OFF"
+    max_btn = f"🎯 အများဆုံး:{max_p}ms" if max_p is not None else "🎯 အများဆုံး: အကန့်မရှိ"
 
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("⚡ Post 2 Keys", callback_data="act:post:auto"),
-                InlineKeyboardButton("🚀 2x Fastest", callback_data="act:post:best"),
+                InlineKeyboardButton("⚡ ၂ ခု တင်မည်", callback_data="act:post:auto"),
+                InlineKeyboardButton("🚀 အမြန်ဆုံး ၂ ခု", callback_data="act:post:best"),
             ],
             [
-                InlineKeyboardButton("🇸🇬 2x SG", callback_data="act:post:sg"),
-                InlineKeyboardButton("🇯🇵 2x JP", callback_data="act:post:jp"),
+                InlineKeyboardButton("🇸🇬 စင်ကာပူ ၂ ခု", callback_data="act:post:sg"),
+                InlineKeyboardButton("🇯🇵 ဂျပန် ၂ ခု", callback_data="act:post:jp"),
             ],
             [
-                InlineKeyboardButton("🔍 Preview 2", callback_data="act:preview:auto"),
-                InlineKeyboardButton("📊 Ping Stats", callback_data="act:stats"),
+                InlineKeyboardButton("🔍 စမ်းကြည့်မည်", callback_data="act:preview:auto"),
+                InlineKeyboardButton("📊 Ping စာရင်း", callback_data="act:stats"),
             ],
             [
                 InlineKeyboardButton(sched_btn, callback_data="act:toggle_sched"),
@@ -460,7 +460,7 @@ def build_panel_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(repl_btn, callback_data="act:toggle_replace"),
-                InlineKeyboardButton("📄 Export Live", callback_data="act:export_live"),
+                InlineKeyboardButton("📄 Live ထုတ်ယူ", callback_data="act:export_live"),
             ],
         ]
     )
@@ -471,22 +471,22 @@ def build_panel_text() -> str:
     _, period_desc = get_period_code(now_mmt)
     rem_min = max(0, int(NEXT_RUN_TS - time.time())) // 60
     sched_label = (
-        "Daily 08:00 & 13:00 MMT"
+        "နေ့စဉ် 08:00 & 13:00 MMT"
         if STATE.get("schedule_mode") == "daily_8_13"
-        else f"Every {int(STATE.get('interval_seconds', 21600)) // 3600}h"
+        else f"{int(STATE.get('interval_seconds', 21600)) // 3600} နာရီခြား"
     )
     last_ms = f"{STATE['last_ping_ms']:.0f}ms" if STATE.get("last_ping_ms") is not None else "—"
     max_p = STATE.get("max_ping_ms")
-    max_str = f"{max_p}ms" if max_p is not None else "Any"
+    max_str = f"{max_p}ms" if max_p is not None else "အကန့်မရှိ"
 
     return (
-        "🎛 <b>Control Panel (Admin)</b>\n"
-        f"🕒 MMT: <code>{html.escape(now_mmt.strftime('%Y-%m-%d %I:%M %p'))}</code>\n"
-        f"🧭 Window: <code>{html.escape(period_desc)}</code>\n"
-        f"📢 Channel: <code>{html.escape(str(CHANNEL_ID))}</code> • Batch: <code>2 Keys</code>\n"
-        f"🗓 Schedule: <code>{html.escape(sched_label)}</code> (~<code>{rem_min}m</code>)\n"
-        f"🎯 Max Ping: <code>{max_str}</code> • Last: <code>{last_ms}</code>\n"
-        f"📦 Batches Sent: <code>{STATE.get('total_posts', 0)}</code> • Last: <code>{html.escape(str(STATE.get('last_post_mmt', '—')))}</code>"
+        "🎛 <b>ထိန်းချုပ်ခလုတ်ခုံ (Admin)</b>\n"
+        f"🕒 အချိန် (MMT): <code>{html.escape(now_mmt.strftime('%Y-%m-%d %I:%M %p'))}</code>\n"
+        f"🧭 အချိန်ပိုင်း: <code>{html.escape(period_desc)}</code>\n"
+        f"📢 Channel: <code>{html.escape(str(CHANNEL_ID))}</code> • တစ်ခါပို့: <code>၂ ခု</code>\n"
+        f"🗓 အစီအစဉ်: <code>{html.escape(sched_label)}</code> (~<code>{rem_min} မိနစ်</code> ကျန်)\n"
+        f"🎯 Max Ping: <code>{max_str}</code> • နောက်ဆုံး Ping: <code>{last_ms}</code>\n"
+        f"📦 ပို့ပြီးအတွဲ: <code>{STATE.get('total_posts', 0)}</code> • နောက်ဆုံး: <code>{html.escape(str(STATE.get('last_post_mmt', '—')))}</code>"
     )
 
 
@@ -495,14 +495,14 @@ async def execute_channel_post(bot: Bot, mode: str = "auto", ignore_cooldown: bo
     cd = int(STATE.get("cooldown_seconds", 60))
     if not ignore_cooldown and (now_ts - float(STATE.get("last_post_ts", 0.0))) < cd:
         wait_s = int(cd - (now_ts - float(STATE.get("last_post_ts", 0.0))))
-        return False, f"Cooldown active ({wait_s}s left)"
+        return False, f"ခဏစောင့်ပါ ({wait_s} စက္ကန့် ကျန်သေးသည်)"
 
     now_mmt = datetime.now(TZ)
     keys = fetch_ss_keys(SUB_URL)
     picked = pick_two_keys_by_mode(keys, mode, now_mmt)
 
     if not picked:
-        return False, "No available ss:// key found."
+        return False, "သင့်တော်တဲ့ ss:// key မတွေ့ပါ။"
 
     if STATE.get("replace_old_post") and STATE.get("last_channel_msg_id"):
         try:
@@ -533,8 +533,8 @@ async def execute_channel_post(bot: Bot, mode: str = "auto", ignore_cooldown: bo
     STATE["posted_hashes"] = posted_list[-500:]
     save_state(STATE)
 
-    ms_text = f" (best {best_ms:.0f}ms)" if best_ms is not None else ""
-    return True, f"Posted {len(picked)} keys{ms_text}"
+    ms_text = f" (အမြန်ဆုံး {best_ms:.0f}ms)" if best_ms is not None else ""
+    return True, f"Key {len(picked)} ခု တင်ပြီးပါပြီ{ms_text}"
 
 
 async def scheduled_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -577,7 +577,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not query or not query.from_user:
         return
     if query.from_user.id != ADMIN_USER_ID:
-        await query.answer("Unauthorized", show_alert=True)
+        await query.answer("ခွင့်ပြုချက် မရှိပါ။", show_alert=True)
         return
 
     await query.answer()
@@ -600,9 +600,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             keys = fetch_ss_keys(SUB_URL)
             picked = pick_two_keys_by_mode(keys, mode, now_mmt)
             if not picked:
-                preview_box = "⚠️ No key available."
+                preview_box = "⚠️ Key မတွေ့ရှိပါ။"
             else:
-                parts = ["🔎 <b>Preview (2 Keys)</b>"]
+                parts = ["🔎 <b>စမ်းကြည့်ရန် (၂ ခု)</b>"]
                 for i, (k, tag, ms) in enumerate(picked, start=1):
                     ms_s = f" • {ms:.0f}ms" if ms is not None else ""
                     parts.append(f"#{i} <b>{html.escape(tag)}{html.escape(ms_s)}</b>\n<code>{html.escape(k)}</code>")
@@ -624,10 +624,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             aead_live = sum(1 for k in keys if is_aead_cipher(k) and ping_map.get(k) is not None)
 
             stats_box = (
-                "📊 <b>Ping &amp; Sub Stats</b>\n"
-                f"• Total SS: <code>{len(keys)}</code> • Live: <code>{len(alive_vals)}</code>\n"
-                f"• Best: <code>{best_ms}</code> • Avg: <code>{avg_ms}</code>\n"
-                f"• Live SG: <code>{sg_live}</code> • Live JP: <code>{jp_live}</code> • AEAD: <code>{aead_live}</code>"
+                "📊 <b>Ping နှင့် Subscription စာရင်း</b>\n"
+                f"• စုစုပေါင်း SS: <code>{len(keys)}</code> • လိုင်းမိ: <code>{len(alive_vals)}</code>\n"
+                f"• အမြန်ဆုံး: <code>{best_ms}</code> • ပျမ်းမျှ: <code>{avg_ms}</code>\n"
+                f"• SG လိုင်းမိ: <code>{sg_live}</code> • JP လိုင်းမိ: <code>{jp_live}</code> • AEAD: <code>{aead_live}</code>"
             )
             await query.edit_message_text(
                 f"{stats_box}\n\n{build_panel_text()}",
@@ -651,7 +651,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             save_state(STATE)
             sync_schedule_jobs(context)
             await query.edit_message_text(
-                f"🗓 Schedule updated.\n\n{build_panel_text()}",
+                f"🗓 အချိန်အစီအစဉ် ပြောင်းလဲပြီးပါပြီ။\n\n{build_panel_text()}",
                 reply_markup=build_panel_keyboard(),
                 parse_mode="HTML",
             )
@@ -663,7 +663,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             STATE["max_ping_ms"] = thresholds[(idx + 1) % len(thresholds)]
             save_state(STATE)
             await query.edit_message_text(
-                f"🎯 Max ping limit updated.\n\n{build_panel_text()}",
+                f"🎯 Max Ping ကန့်သတ်ချက် ပြောင်းပြီးပါပြီ။\n\n{build_panel_text()}",
                 reply_markup=build_panel_keyboard(),
                 parse_mode="HTML",
             )
@@ -671,8 +671,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif data == "act:toggle_ping":
             STATE["ping_enabled"] = not bool(STATE.get("ping_enabled", True))
             save_state(STATE)
+            label = "ဖွင့်" if STATE["ping_enabled"] else "ပိတ်"
             await query.edit_message_text(
-                f"🏓 Ping set to <b>{'ON' if STATE['ping_enabled'] else 'OFF'}</b>.\n\n{build_panel_text()}",
+                f"🏓 Ping စစ်ဆေးမှုကို <b>{label}</b> ထားပါပြီ။\n\n{build_panel_text()}",
                 reply_markup=build_panel_keyboard(),
                 parse_mode="HTML",
             )
@@ -680,8 +681,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif data == "act:toggle_multi":
             STATE["multi_ping"] = not bool(STATE.get("multi_ping", True))
             save_state(STATE)
+            label = "၂ ကြိမ် ပျမ်းမျှ" if STATE["multi_ping"] else "၁ ကြိမ် မြန်"
             await query.edit_message_text(
-                f"📡 Multi-sample ping: <b>{'2x Avg ON' if STATE['multi_ping'] else '1x Fast'}</b>.\n\n{build_panel_text()}",
+                f"📡 Ping တိုင်းတာမှု: <b>{label}</b>\n\n{build_panel_text()}",
                 reply_markup=build_panel_keyboard(),
                 parse_mode="HTML",
             )
@@ -689,8 +691,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif data == "act:toggle_aead":
             STATE["prefer_aead"] = not bool(STATE.get("prefer_aead", True))
             save_state(STATE)
+            label = "AEAD ဦးစားပေး" if STATE["prefer_aead"] else "Cipher အားလုံး"
             await query.edit_message_text(
-                f"🛡 AEAD priority: <b>{'ON' if STATE['prefer_aead'] else 'ALL'}</b>.\n\n{build_panel_text()}",
+                f"🛡 Encryption ရွေးချယ်မှု: <b>{label}</b>\n\n{build_panel_text()}",
                 reply_markup=build_panel_keyboard(),
                 parse_mode="HTML",
             )
@@ -698,8 +701,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif data == "act:toggle_dedup":
             STATE["dedup_enabled"] = not bool(STATE.get("dedup_enabled", True))
             save_state(STATE)
+            label = "ဖွင့်" if STATE["dedup_enabled"] else "ပိတ်"
             await query.edit_message_text(
-                f"🔁 Dedup set to <b>{'ON' if STATE['dedup_enabled'] else 'OFF'}</b>.\n\n{build_panel_text()}",
+                f"🔁 ထပ်မတင်စနစ်ကို <b>{label}</b> ထားပါပြီ။\n\n{build_panel_text()}",
                 reply_markup=build_panel_keyboard(),
                 parse_mode="HTML",
             )
@@ -707,8 +711,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif data == "act:toggle_replace":
             STATE["replace_old_post"] = not bool(STATE.get("replace_old_post", False))
             save_state(STATE)
+            label = "ဖွင့်" if STATE["replace_old_post"] else "ပိတ်"
             await query.edit_message_text(
-                f"🗑 Replace old post: <b>{'ON' if STATE['replace_old_post'] else 'OFF'}</b>.\n\n{build_panel_text()}",
+                f"🗑 Post ဟောင်းဖျက်စနစ်ကို <b>{label}</b> ထားပါပြီ။\n\n{build_panel_text()}",
                 reply_markup=build_panel_keyboard(),
                 parse_mode="HTML",
             )
@@ -721,7 +726,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
             if not live_keys:
                 await query.edit_message_text(
-                    f"⚠️ No live ss:// keys found right now.\n\n{build_panel_text()}",
+                    f"⚠️ လက်ရှိ လိုင်းမိတဲ့ ss:// key မတွေ့ပါ။\n\n{build_panel_text()}",
                     reply_markup=build_panel_keyboard(),
                     parse_mode="HTML",
                 )
@@ -732,10 +737,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await context.bot.send_document(
                 chat_id=ADMIN_USER_ID,
                 document=buf,
-                caption=f"Live SS Keys: {len(live_keys)}/{len(keys)}",
+                caption=f"လိုင်းမိ SS Key များ: {len(live_keys)}/{len(keys)}",
             )
             await query.edit_message_text(
-                f"📄 Exported <b>{len(live_keys)}</b> live keys to your DM.\n\n{build_panel_text()}",
+                f"📄 လိုင်းမိ key <b>{len(live_keys)}</b> ခုကို DM ထဲ ပို့ပေးလိုက်ပါပြီ။\n\n{build_panel_text()}",
                 reply_markup=build_panel_keyboard(),
                 parse_mode="HTML",
             )
@@ -757,7 +762,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button_handler))
 
     sync_schedule_jobs(app)
-    logging.info("2-Key Engaging SS Bot started -> channel=%s", CHANNEL_ID)
+    logging.info("Burmese Panel 2-Key SS Bot started -> channel=%s", CHANNEL_ID)
     app.run_polling()
 
 
